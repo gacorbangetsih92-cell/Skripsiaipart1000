@@ -5,7 +5,6 @@ from pathlib import Path
 from formatter import format_document
 from pdf_engine import convert_to_pdf
 
-
 st.set_page_config(
     page_title="SkripsiRapi AI",
     page_icon="📚",
