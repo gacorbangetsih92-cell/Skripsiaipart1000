@@ -1,11 +1,9 @@
-from python-docx import Document
+from docx import Document
 from docx.shared import Cm, Pt
 from docx.enum.text import WD_ALIGN_PARAGRAPH
-from docx.enum.section import WD_SECTION
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 import re
-
 
 def set_font(run, name="Times New Roman", size=12):
     run.font.name = name
