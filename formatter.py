@@ -1,520 +1,844 @@
+"""
+formatter.py - SkripsiRapi AI
+Merapikan skripsi .docx: halaman, font, judul BAB/subbab, daftar, caption tabel,
+tabel, daftar pustaka, nomor halaman (romawi/arab), dan daftar isi otomatis.
+
+format_document(...) mengembalikan laporan {"fixed": [...], "warnings": [...]}.
+"""
+from __future__ import annotations
+
+import copy
+import re
+from collections import Counter
+
 from docx import Document
+from docx.enum.table import WD_ALIGN_VERTICAL, WD_TABLE_ALIGNMENT
 from docx.enum.style import WD_STYLE_TYPE
-from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.enum.text import WD_ALIGN_PARAGRAPH as ALIGN
+from docx.enum.text import WD_TAB_ALIGNMENT, WD_TAB_LEADER
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
-from docx.shared import Cm, Pt, RGBColor
+from docx.shared import Cm, Emu, Pt, RGBColor
 from docx.table import Table
 from docx.text.paragraph import Paragraph
-from docx.text.run import Run
-import re
 
-BLACK = RGBColor(0, 0, 0)
-CAPTION_BOLD = True          # ubah ke False kalau caption tabel/gambar tidak ingin tebal
+DEFAULT_MARGINS = {"left": 4.0, "right": 3.0, "top": 3.0, "bottom": 3.0}
 
-# ----------------------------------------------------------------------
-# Pola deteksi
-# ----------------------------------------------------------------------
-# Judul tanpa nomor (harus SATU baris penuh, jadi baris daftar isi tidak ikut kena)
-FRONT_RE = re.compile(
-    r"^(abstrak|abstract|kata\s+pengantar|prakata|ucapan\s+terima\s+kasih|"
-    r"halaman\s+(pengesahan|persetujuan|pernyataan)|pernyataan\s+keaslian|"
-    r"daftar\s+(isi|tabel|gambar|lampiran|singkatan|pustaka|referensi)|"
-    r"lampiran(\s+\d+)?|riwayat\s+hidup)\s*$",
-    re.I,
+SMALL_WORDS = {
+    "dan", "di", "ke", "dari", "yang", "untuk", "pada", "dengan", "atau",
+    "terhadap", "dalam", "bagi", "oleh", "serta", "sebagai", "atas",
+    "antara", "tentang",
+}
+
+FRONT_KEYS = {
+    "ABSTRAK", "ABSTRACT", "KATA PENGANTAR", "DAFTAR ISI", "DAFTAR TABEL",
+    "DAFTAR GAMBAR", "DAFTAR LAMPIRAN", "DAFTAR SINGKATAN", "DAFTAR ISTILAH",
+    "DAFTAR PUSTAKA", "LEMBAR PERSETUJUAN", "LEMBAR PENGESAHAN",
+    "HALAMAN PERSETUJUAN", "HALAMAN PENGESAHAN", "PERNYATAAN KEASLIAN",
+    "HALAMAN PERNYATAAN", "MOTTO", "PERSEMBAHAN", "RIWAYAT HIDUP",
+}
+
+CHAPTER_RE = re.compile(r"^BAB\s+([IVXLC]+|\d+)\b[\s.:\-–]*(.*)$", re.IGNORECASE)
+SUB_RE = re.compile(r"^(\d+(?:\.\d+)+)\.?\s+(\S.*)$")
+LIST_RE = re.compile(r"^\(?(\d{1,2}|[A-Za-z])[.)]\s+\S")
+LIST_MARK_RE = re.compile(r"^\s*\(?(?:\d{1,2}|[A-Za-z])[.)]\s+")
+CAPTION_RE = re.compile(
+    r"^(Tabel|Gambar|Grafik|Diagram|Bagan|TABEL|GAMBAR|GRAFIK)\s+(\d+(?:\.\d+)*)\s*[.:\-–]?\s*(.*)$"
 )
-TOC_TITLES = {"daftar isi", "daftar tabel", "daftar gambar", "daftar lampiran"}
-BAB_RE = re.compile(r"^BAB\s+([IVXLCDM]+|\d+)\b", re.I)
-BAB_ONLY_RE = re.compile(r"^BAB\s+([IVXLCDM]+|\d+)\s*$", re.I)
-SUB_RE = re.compile(r"^\d+\.\d+(\.\d+)*\.?\s+\S")
-SUB3_RE = re.compile(r"^\d+\.\d+\.\d+")
-CAPTION_RE = re.compile(r"^(tabel|gambar|diagram|bagan|table|figure)\s+\d+([.\-]\d+)*", re.I)
-LIST_RE = re.compile(r"^(\d+[\.\)]|[a-zA-Z][\.\)]|[-\u2022\u2013])\s+\S")
-KEYWORD_RE = re.compile(r"^(kata\s+kunci|keywords?)\s*:", re.I)
-# baris daftar isi: titik-titik/tab lalu nomor halaman
-LEADER_RE = re.compile(r"(\.{3,}|\u2026|\t)\s*[0-9ivxlcdm]+\s*$", re.I)
-TRAILING_PAGE_RE = re.compile(r"\S\s+\d+\s*$")
+NOTE_RE = re.compile(r"^(Sumber|Catatan|Keterangan)\s*:", re.IGNORECASE)
+DATE_SIGN_RE = re.compile(r"^[A-Z][\w ]+,\s*\d{1,2}\s+\w+\s+\d{4}$")
+TOC_ENTRY_RE = re.compile(r"(\.{3,}|…{2,}|\t+|\s{3,})\s*[0-9ivxlcdm]{1,5}\s*$", re.IGNORECASE)
+REF_FIX_RE = re.compile(
+    r"^([^,()\d]+),\s*([A-Za-z][A-Za-z. ]*?)\.?\s+\(?(\d{4})\)?[.,]?\s+(\S.*)$"
+)
 
 
-# ----------------------------------------------------------------------
-# Helper font & style
-# ----------------------------------------------------------------------
-def _force_rfonts(rpr, name):
-    """Set semua slot font dan buang atribut theme (theme font menimpa nama font)."""
-    rfonts = rpr.get_or_add_rFonts()
-    for attr in ("w:ascii", "w:hAnsi", "w:eastAsia", "w:cs"):
-        rfonts.set(qn(attr), name)
-    for attr in ("w:asciiTheme", "w:hAnsiTheme", "w:eastAsiaTheme", "w:cstheme"):
-        if rfonts.get(qn(attr)) is not None:
-            del rfonts.attrib[qn(attr)]
+# ----------------------------------------------------------------- util kecil
+class Report:
+    def __init__(self):
+        self.fixed = Counter()
+        self.warnings = []
+
+    def fix(self, msg, n=1):
+        self.fixed[msg] += n
+
+    def warn(self, msg):
+        if msg not in self.warnings:
+            self.warnings.append(msg)
+
+    def as_dict(self):
+        fixed = [f"{m} ({n}x)" if n > 1 else m for m, n in self.fixed.items()]
+        return {"fixed": fixed, "warnings": self.warnings}
 
 
-def set_font(run, name="Times New Roman", size=12):
-    run.font.name = name
-    run.font.size = Pt(size)
-    _force_rfonts(run._element.get_or_add_rPr(), name)
+def _roman(s: str) -> int:
+    vals = {"I": 1, "V": 5, "X": 10, "L": 50, "C": 100}
+    total, prev = 0, 0
+    for ch in reversed(s.upper()):
+        v = vals.get(ch, 0)
+        if v < prev:
+            total -= v
+        else:
+            total += v
+            prev = v
+    return total
 
 
-def _style_font(style, name, size=None):
-    style.font.name = name
-    if size is not None:
-        style.font.size = Pt(size)
-    _force_rfonts(style.element.get_or_add_rPr(), name)
+def _clean(s: str) -> str:
+    return re.sub(r"\s+", " ", s.replace("\u00a0", " ")).strip()
 
 
-def get_style(doc, name):
-    """Ambil style; kalau tidak ada (mis. dokumen dari Google Docs/WPS) buat baru."""
+def _is_blank(p: Paragraph) -> bool:
+    if p.text.strip():
+        return False
+    return not p._p.xpath(".//w:drawing | .//w:pict | .//w:object")
+
+
+def _is_heading_text(s: str) -> bool:
+    words = s.split()
+    if not words or len(words) > 14 or not s[0].isupper():
+        return False
+    if s.endswith((".", ",", ";", ":")):
+        return False
+    if s.isupper():
+        return True
+    return all(w[0].isupper() or w.lower() in SMALL_WORDS for w in words if w[0].isalpha())
+
+
+def _title_case(s: str) -> str:
+    s = _clean(s)
+    upper = s.isupper()
+    out = []
+    for i, w in enumerate(s.split(" ")):
+        core = w.lower()
+        if upper:
+            w = core
+        if i > 0 and core.strip("(),:;") in SMALL_WORDS:
+            out.append(core)
+        else:
+            out.append(re.sub(r"^(\W*)(\w)", lambda m: m.group(1) + m.group(2).upper(), w, count=1))
+    return " ".join(out)
+
+
+def _normalize_rfonts(rpr, name):
+    rf = rpr.find(qn("w:rFonts"))
+    if rf is None:
+        rf = OxmlElement("w:rFonts")
+        rpr.insert(0, rf)
+    for k in list(rf.attrib):
+        del rf.attrib[k]
+    for a in ("ascii", "hAnsi", "eastAsia", "cs"):
+        rf.set(qn("w:" + a), name)
+
+
+def _font_runs(p: Paragraph, name, size=None, bold=None, italic=None):
+    for r in p.runs:
+        r.font.name = name
+        _normalize_rfonts(r._r.get_or_add_rPr(), name)
+        if size:
+            r.font.size = Pt(size)
+        if bold is not None:
+            r.font.bold = bold
+        if italic is not None:
+            r.font.italic = italic
+
+
+def _simple_text_run(r) -> bool:
+    return bool(r._r.xpath("./w:t")) and not r._r.xpath(
+        "./w:drawing | ./w:br | ./w:tab | ./w:pict | ./w:fldChar"
+    )
+
+
+def _tidy_text(p: Paragraph) -> int:
+    """Rapikan spasi ganda / spasi sebelum tanda baca, per run (format aman)."""
+    n = 0
+    for r in p.runs:
+        if not _simple_text_run(r):
+            continue
+        new = re.sub(r"[ \t\u00a0]{2,}", " ", r.text)
+        new = re.sub(r"\s+([,.;:])(?=\s|$)", r"\1", new)
+        if new != r.text:
+            r.text = new
+            n += 1
+    runs = [r for r in p.runs if _simple_text_run(r)]
+    if runs:
+        if runs[0].text != runs[0].text.lstrip():
+            runs[0].text = runs[0].text.lstrip()
+            n += 1
+        if runs[-1].text != runs[-1].text.rstrip():
+            runs[-1].text = runs[-1].text.rstrip()
+            n += 1
+    return n
+
+
+def _strip_numpr(p: Paragraph):
+    pPr = p._p.pPr
+    if pPr is not None:
+        for e in pPr.findall(qn("w:numPr")):
+            pPr.remove(e)
+
+
+# ------------------------------------------------------------ section & style
+def _clean_sectpr(sp):
+    for tag in ("w:headerReference", "w:footerReference", "w:pgNumType", "w:titlePg"):
+        for e in sp.findall(qn(tag)):
+            sp.remove(e)
+
+
+def _reset_sections(doc):
+    body = doc.element.body
+    for sp in body.xpath("./w:p/w:pPr/w:sectPr"):
+        sp.getparent().remove(sp)
+    final = body.find(qn("w:sectPr"))
+    if final is not None:
+        _clean_sectpr(final)
+
+
+def _set_pgnum(sectpr, fmt, start):
+    for old in sectpr.findall(qn("w:pgNumType")):
+        sectpr.remove(old)
+    pg = OxmlElement("w:pgNumType")
+    pg.set(qn("w:fmt"), fmt)
+    pg.set(qn("w:start"), str(start))
+    cols = sectpr.find(qn("w:cols"))
+    if cols is not None:
+        cols.addprevious(pg)
+    else:
+        mar = sectpr.find(qn("w:pgMar"))
+        (mar.addnext(pg) if mar is not None else sectpr.append(pg))
+
+
+def _break_before(doc, heading_p: Paragraph):
+    """Pasang section break (halaman baru) tepat sebelum paragraf judul."""
+    el = heading_p._p
+    prev = el.getprevious()
+    if prev is not None and prev.tag == qn("w:p") and prev.find(qn("w:pPr") + "/" + qn("w:sectPr")) is None:
+        target = prev
+    else:
+        target = OxmlElement("w:p")
+        el.addprevious(target)
+    sp = copy.deepcopy(doc.element.body.find(qn("w:sectPr")))
+    _clean_sectpr(sp)
+    target.get_or_add_pPr().append(sp)
+
+
+def _add_field(paragraph, instr, font, size):
+    def run_with(child):
+        r = paragraph.add_run()
+        r._r.append(child)
+        r.font.name = font
+        r.font.size = Pt(size)
+        _normalize_rfonts(r._r.get_or_add_rPr(), font)
+
+    b = OxmlElement("w:fldChar"); b.set(qn("w:fldCharType"), "begin")
+    t = OxmlElement("w:instrText"); t.set(qn("xml:space"), "preserve"); t.text = f" {instr} "
+    s = OxmlElement("w:fldChar"); s.set(qn("w:fldCharType"), "separate")
+    x = OxmlElement("w:t"); x.text = "1"
+    e = OxmlElement("w:fldChar"); e.set(qn("w:fldCharType"), "end")
+    for c in (b, t, s, x, e):
+        run_with(c)
+
+
+def _setup_footer(section, font, size, fmt, start):
+    section.footer.is_linked_to_previous = False
+    ftr = section.footer
+    for extra in ftr.paragraphs[1:]:
+        extra._p.getparent().remove(extra._p)
+    p = ftr.paragraphs[0]
+    p.clear()
+    p.alignment = ALIGN.CENTER
+    _add_field(p, "PAGE", font, size)
+    _set_pgnum(section._sectPr, fmt, start)
+
+
+def _get_style(doc, name):
     try:
         return doc.styles[name]
     except KeyError:
-        pass
-    for st in doc.styles:  # cocokkan tanpa peduli huruf besar/kecil
-        if st.name and st.name.lower() == name.lower():
-            return st
-    style = doc.styles.add_style(name, WD_STYLE_TYPE.PARAGRAPH)
-    style.base_style = doc.styles["Normal"]
-    return style
+        return doc.styles.add_style(name, WD_STYLE_TYPE.PARAGRAPH)
 
 
-def _ensure_outline(style, level):
-    ppr = style.element.get_or_add_pPr()
-    if ppr.find(qn("w:outlineLvl")) is None:
-        el = OxmlElement("w:outlineLvl")
-        el.set(qn("w:val"), str(level - 1))
-        ppr.append(el)
+def _style_font(style, name, size, bold=None, italic=False):
+    f = style.font
+    f.name = name
+    f.size = Pt(size)
+    f.italic = italic
+    if bold is not None:
+        f.bold = bold
+    f.color.rgb = RGBColor(0, 0, 0)
+    _normalize_rfonts(style.element.get_or_add_rPr(), name)
 
 
-def setup_styles(doc, font, size, spacing):
-    # default dokumen (sering memakai theme font Calibri)
-    defaults = doc.styles.element.find(qn("w:docDefaults"))
-    if defaults is not None:
-        rpr = defaults.find(qn("w:rPrDefault") + "/" + qn("w:rPr"))
-        if rpr is not None:
-            _force_rfonts(rpr, font)
-
-    # semua style paragraf/karakter: samakan nama font
-    for st in doc.styles:
-        if st.type in (WD_STYLE_TYPE.PARAGRAPH, WD_STYLE_TYPE.CHARACTER):
-            try:
-                _style_font(st, font)
-            except Exception:
-                pass
+def _setup_styles(doc, font, size, spacing, mg):
+    dd = doc.styles.element.find(qn("w:docDefaults"))
+    if dd is not None:
+        rf = dd.find(".//" + qn("w:rFonts"))
+        if rf is not None:
+            for k in list(rf.attrib):
+                del rf.attrib[k]
+            for a in ("ascii", "hAnsi", "eastAsia", "cs"):
+                rf.set(qn("w:" + a), font)
 
     normal = doc.styles["Normal"]
-    _style_font(normal, font, size)
-    normal.paragraph_format.space_before = Pt(0)
-    normal.paragraph_format.space_after = Pt(0)
-    normal.paragraph_format.line_spacing = spacing
-
-    for level in (1, 2, 3):
-        st = get_style(doc, f"Heading {level}")
-        _style_font(st, font, size)
-        st.font.bold = True
-        st.font.italic = False
-        st.font.underline = False
-        st.font.color.rgb = BLACK          # buang warna biru bawaan Word
-        st.font.all_caps = level == 1
-        pf = st.paragraph_format
-        pf.alignment = WD_ALIGN_PARAGRAPH.CENTER if level == 1 else WD_ALIGN_PARAGRAPH.LEFT
-        pf.keep_with_next = True
-        pf.keep_together = True
-        pf.space_before = Pt(0)
-        pf.space_after = Pt(12 if level == 1 else 0)
-        pf.line_spacing = spacing
-        pf.first_line_indent = Cm(0)
-        _ensure_outline(st, level)
-
-
-def all_runs(paragraph):
-    """Semua run, termasuk yang ada di dalam hyperlink (paragraph.runs melewatkannya)."""
-    return [Run(r, paragraph) for r in paragraph._p.iter(qn("w:r"))]
-
-
-# ----------------------------------------------------------------------
-# Nomor halaman
-# ----------------------------------------------------------------------
-def _field_run(paragraph, font, size, fld_type=None, instr=None, text=None):
-    run = paragraph.add_run()
-    if fld_type:
-        el = OxmlElement("w:fldChar")
-        el.set(qn("w:fldCharType"), fld_type)
-        run._r.append(el)
-    if instr:
-        el = OxmlElement("w:instrText")
-        el.set(qn("xml:space"), "preserve")
-        el.text = instr
-        run._r.append(el)
-    if text:
-        run.text = text
-    set_font(run, font, size)
-
-
-def add_page_number(paragraph, font="Times New Roman", size=12):
-    # bersihkan isi lama supaya nomor tidak dobel kalau dijalankan berkali-kali
-    for child in list(paragraph._p):
-        if child.tag != qn("w:pPr"):
-            paragraph._p.remove(child)
-    paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    _field_run(paragraph, font, size, fld_type="begin")
-    _field_run(paragraph, font, size, instr=" PAGE ")
-    _field_run(paragraph, font, size, fld_type="separate")
-    _field_run(paragraph, font, size, text="1")
-    _field_run(paragraph, font, size, fld_type="end")
-
-
-# ----------------------------------------------------------------------
-# Klasifikasi paragraf
-# ----------------------------------------------------------------------
-def _is_bab(t):
-    return bool(BAB_RE.match(t)) and len(t) <= 120 and not t.endswith((".", ";", ","))
-
-
-def _is_sub(t):
-    return (
-        bool(SUB_RE.match(t))
-        and len(t) <= 150
-        and len(t.split()) <= 20
-        and not t.endswith((".", ";", ":", ","))
-    )
-
-
-def _has_numbering(p):
-    ppr = p._p.pPr
-    return ppr is not None and ppr.numPr is not None
-
-
-def classify(paragraphs):
-    texts = [re.sub(r"\s+", " ", p.text.replace("\t", "\t")).strip() for p in paragraphs]
-    # pertahankan tab asli untuk deteksi daftar isi
-    raw = [p.text.strip() for p in paragraphs]
-
-    # --- cover = semua teks sebelum judul struktural pertama
-    first_struct = None
-    for i, t in enumerate(texts):
-        if t and (FRONT_RE.match(t) or _is_bab(t)):
-            first_struct = i
-            break
-    cover_end = None
-    if first_struct:
-        n_text = sum(1 for t in texts[:first_struct] if t)
-        if 0 < n_text <= 30:
-            cover_end = first_struct
-
-    kinds = []
-    in_toc = False
-    in_pustaka = False
-    pending_title = False
-
-    for i, (p, t) in enumerate(zip(paragraphs, texts)):
-        if not t:
-            kinds.append("empty")
-            continue
-        if cover_end is not None and i < cover_end:
-            kinds.append("cover")
-            continue
-
-        style_name = p.style.name if p.style is not None and p.style.name else ""
-
-        # --- baris daftar isi
-        if style_name.lower().startswith("toc"):
-            kinds.append("toc")
-            continue
-        toc_like = bool(LEADER_RE.search(raw[i])) or (
-            in_toc and bool(TRAILING_PAGE_RE.search(t)) and not BAB_ONLY_RE.match(t)
-        )
-        if toc_like:
-            kinds.append("toc")
-            continue
-
-        # --- judul tanpa nomor (Abstrak, Kata Pengantar, Daftar Pustaka, dst.)
-        if FRONT_RE.match(t):
-            low = t.lower()
-            in_toc = low in TOC_TITLES
-            in_pustaka = bool(re.match(r"daftar\s+(pustaka|referensi)", low))
-            pending_title = False
-            kinds.append("front")
-            continue
-
-        # --- BAB
-        if _is_bab(t):
-            in_toc = False
-            in_pustaka = False
-            if BAB_ONLY_RE.match(t):
-                pending_title = True
-                kinds.append("bab_only")
-            else:
-                pending_title = False
-                kinds.append("bab")
-            continue
-
-        # --- baris judul setelah "BAB I" (mis. PENDAHULUAN)
-        if pending_title:
-            pending_title = False
-            if len(t) <= 100 and not t.endswith("."):
-                kinds.append("chapter_title")
-                continue
-
-        # --- subbab bernomor
-        if _is_sub(t):
-            kinds.append("h3" if SUB3_RE.match(t) else "h2")
-            continue
-
-        # --- paragraf yang sudah bergaya Heading di dokumen asal
-        m = re.match(r"heading\s*(\d)", style_name, re.I)
-        if m and len(t) <= 150:
-            lvl = int(m.group(1))
-            kinds.append("h1_other" if lvl == 1 else ("h2" if lvl == 2 else "h3"))
-            continue
-
-        # --- caption tabel/gambar
-        if CAPTION_RE.match(t) and len(t) <= 150 and not t.endswith("."):
-            kinds.append("caption")
-            continue
-
-        if KEYWORD_RE.match(t):
-            kinds.append("keywords")
-            continue
-
-        if in_pustaka:
-            kinds.append("pustaka")
-            continue
-
-        if _has_numbering(p) or style_name.lower().startswith("list") or LIST_RE.match(t):
-            kinds.append("list")
-            continue
-
-        kinds.append("body")
-
-    return kinds, cover_end
-
-
-# ----------------------------------------------------------------------
-# Tabel
-# ----------------------------------------------------------------------
-def _fit_table(t_el, usable):
-    """Kecilkan tabel yang lebih lebar dari area teks supaya tidak keluar margin."""
-    tbl_pr = t_el.find(qn("w:tblPr"))
-    tbl_w = tbl_pr.find(qn("w:tblW")) if tbl_pr is not None else None
-    if tbl_w is not None and tbl_w.get(qn("w:type")) == "pct":
-        return
-    grid = t_el.find(qn("w:tblGrid"))
-    cols = grid.findall(qn("w:gridCol")) if grid is not None else []
-    total = sum(int(c.get(qn("w:w"), 0) or 0) for c in cols)
-    if total <= usable:
-        return
-    f = usable / total
-    for c in cols:
-        c.set(qn("w:w"), str(int(int(c.get(qn("w:w"), 0) or 0) * f)))
-    for tcw in t_el.iter(qn("w:tcW")):
-        if tcw.get(qn("w:type")) == "dxa":
-            tcw.set(qn("w:w"), str(int(int(tcw.get(qn("w:w"), 0) or 0) * f)))
-    if tbl_pr is not None:
-        if tbl_w is None:
-            tbl_w = OxmlElement("w:tblW")
-            tbl_pr.append(tbl_w)
-        tbl_w.set(qn("w:w"), str(usable))
-        tbl_w.set(qn("w:type"), "dxa")
-
-
-def format_tables(doc, font, size, usable_twips):
-    body = doc.element.body
-    for t_el in body.findall(qn("w:tbl")):
-        _fit_table(t_el, usable_twips)
-    for t_el in body.iter(qn("w:tbl")):
-        tbl = Table(t_el, doc._body)
-        for p_el in t_el.iter(qn("w:p")):
-            p = Paragraph(p_el, tbl)
-            pf = p.paragraph_format
-            pf.first_line_indent = Cm(0)
-            pf.line_spacing = 1.0
-            pf.space_before = Pt(0)
-            pf.space_after = Pt(0)
-            if p.alignment == WD_ALIGN_PARAGRAPH.JUSTIFY:
-                p.alignment = WD_ALIGN_PARAGRAPH.LEFT
-            for r in all_runs(p):
-                set_font(r, font, size)
-
-
-# ----------------------------------------------------------------------
-# Utama
-# ----------------------------------------------------------------------
-def _layout(p, align, first=0.0, left=0.0, line=1.5, before=0, after=0,
-            keep_next=None, page_break=None):
-    pf = p.paragraph_format
-    p.alignment = align
-    pf.first_line_indent = Cm(first)
-    pf.left_indent = Cm(left)
-    pf.right_indent = Cm(0)
-    pf.line_spacing = line
-    pf.space_before = Pt(before)
-    pf.space_after = Pt(after)
+    _style_font(normal, font, size, bold=False)
+    pf = normal.paragraph_format
+    pf.line_spacing = spacing
+    pf.space_before = Pt(0)
+    pf.space_after = Pt(0)
+    pf.alignment = ALIGN.JUSTIFY
     pf.widow_control = True
-    pf.keep_with_next = keep_next
-    if page_break is True:
-        pf.page_break_before = True
-    elif page_break is False:
-        pf.page_break_before = None
+
+    heads = {  # level: (align, before, after)
+        1: (ALIGN.CENTER, 0, 12),
+        2: (ALIGN.LEFT, 12, 6),
+        3: (ALIGN.LEFT, 6, 6),
+    }
+    for lvl, (al, before, after) in heads.items():
+        st = _get_style(doc, f"Heading {lvl}")
+        st.base_style = normal
+        st.next_paragraph_style = normal
+        _style_font(st, font, size, bold=True)
+        hp = st.paragraph_format
+        hp.alignment = al
+        hp.space_before = Pt(before)
+        hp.space_after = Pt(after)
+        hp.line_spacing = 1.0
+        hp.keep_with_next = True
+        hp.keep_together = True
+        hp.first_line_indent = None
+        hp.left_indent = None
+        ppr = st.element.get_or_add_pPr()
+        for e in ppr.findall(qn("w:outlineLvl")):
+            ppr.remove(e)
+        ol = OxmlElement("w:outlineLvl")
+        ol.set(qn("w:val"), str(lvl - 1))
+        ppr.append(ol)
+
+    text_w = 21.0 - mg["left"] - mg["right"]
+    for lvl, ind in ((1, 0.0), (2, 0.75), (3, 1.5)):
+        st = _get_style(doc, f"TOC {lvl}")
+        st.element.find(qn("w:name")).set(qn("w:val"), f"toc {lvl}")
+        st.base_style = normal
+        _style_font(st, font, size, bold=False)
+        tp = st.paragraph_format
+        tp.alignment = ALIGN.LEFT
+        tp.line_spacing = 1.0
+        tp.space_before = Pt(0)
+        tp.space_after = Pt(6)
+        tp.left_indent = Cm(ind)
+        tp.tab_stops.add_tab_stop(Cm(text_w), WD_TAB_ALIGNMENT.RIGHT, WD_TAB_LEADER.DOTS)
 
 
-def _is_removable_empty(p):
-    el = p._p
-    return not el.xpath(
-        ".//w:drawing | .//w:pict | .//w:object | .//w:fldChar | .//w:sectPr"
+def _page_setup(doc, mg):
+    for s in doc.sections:
+        s.page_width, s.page_height = Cm(21.0), Cm(29.7)
+        s.left_margin, s.right_margin = Cm(mg["left"]), Cm(mg["right"])
+        s.top_margin, s.bottom_margin = Cm(mg["top"]), Cm(mg["bottom"])
+        s.header_distance = s.footer_distance = Cm(1.25)
+
+
+def _toc_paragraph(font, size):
+    p = OxmlElement("w:p")
+
+    def add(child):
+        r = OxmlElement("w:r")
+        r.append(child)
+        p.append(r)
+
+    b = OxmlElement("w:fldChar"); b.set(qn("w:fldCharType"), "begin")
+    t = OxmlElement("w:instrText"); t.set(qn("xml:space"), "preserve")
+    t.text = ' TOC \\o "1-3" \\h \\z \\u '
+    s = OxmlElement("w:fldChar"); s.set(qn("w:fldCharType"), "separate")
+    x = OxmlElement("w:t")
+    x.text = "Daftar isi akan terisi otomatis. Jika kosong: klik kanan di sini > Update Field > Update entire table."
+    e = OxmlElement("w:fldChar"); e.set(qn("w:fldCharType"), "end")
+    for c in (b, t, s, x, e):
+        add(c)
+    return p
+
+
+# -------------------------------------------------------------------- tabel
+def _shade(cell, fill):
+    tcPr = cell._tc.get_or_add_tcPr()
+    for old in tcPr.findall(qn("w:shd")):
+        tcPr.remove(old)
+    shd = OxmlElement("w:shd")
+    shd.set(qn("w:val"), "clear"); shd.set(qn("w:color"), "auto"); shd.set(qn("w:fill"), fill)
+    nxt = None
+    for tag in ("w:noWrap", "w:tcMar", "w:textDirection", "w:tcFitText", "w:vAlign", "w:hideMark"):
+        nxt = tcPr.find(qn(tag))
+        if nxt is not None:
+            break
+    (nxt.addprevious(shd) if nxt is not None else tcPr.append(shd))
+
+
+def _format_table(tbl: Table, font, size, text_w_cm):
+    tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
+    tblPr = tbl._tbl.tblPr
+    for old in tblPr.findall(qn("w:tblBorders")):
+        tblPr.remove(old)
+    borders = OxmlElement("w:tblBorders")
+    for edge in ("top", "left", "bottom", "right", "insideH", "insideV"):
+        e = OxmlElement("w:" + edge)
+        e.set(qn("w:val"), "single"); e.set(qn("w:sz"), "4")
+        e.set(qn("w:space"), "0"); e.set(qn("w:color"), "000000")
+        borders.append(e)
+    nxt = None
+    for tag in ("w:shd", "w:tblLayout", "w:tblCellMar", "w:tblLook"):
+        nxt = tblPr.find(qn(tag))
+        if nxt is not None:
+            break
+    (nxt.addprevious(borders) if nxt is not None else tblPr.append(borders))
+
+    # lebar tidak boleh melebihi area teks
+    grid = tbl._tbl.find(qn("w:tblGrid"))
+    cols = grid.findall(qn("w:gridCol")) if grid is not None else []
+    max_tw = int(text_w_cm / 2.54 * 1440)
+    widths = [int(c.get(qn("w:w"), 0)) for c in cols]
+    if cols and sum(widths) > max_tw:
+        f = max_tw / sum(widths)
+        widths = [int(w * f) for w in widths]
+        for c, w in zip(cols, widths):
+            c.set(qn("w:w"), str(w))
+        for tr in tbl._tbl.tr_lst:
+            idx = 0
+            for tc in tr.tc_lst:
+                span = tc.grid_span
+                tc.width = Emu(sum(widths[idx: idx + span]) * 635)
+                idx += span
+    tblW = tblPr.find(qn("w:tblW"))
+    if tblW is not None and tblW.get(qn("w:type")) == "pct":
+        tblW.set(qn("w:type"), "auto"); tblW.set(qn("w:w"), "0")
+
+    cell_size = max(size - 1, 9)
+    for ri, row in enumerate(tbl.rows):
+        trPr = row._tr.get_or_add_trPr()
+        if trPr.find(qn("w:cantSplit")) is None:
+            trPr.append(OxmlElement("w:cantSplit"))
+        if ri == 0 and trPr.find(qn("w:tblHeader")) is None:
+            trPr.append(OxmlElement("w:tblHeader"))
+        for cell in row.cells:
+            cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
+            if ri == 0:
+                _shade(cell, "D9D9D9")
+            for par in cell.paragraphs:
+                _tidy_text(par)
+                pf = par.paragraph_format
+                pf.first_line_indent = None
+                pf.left_indent = None
+                pf.space_before = Pt(2)
+                pf.space_after = Pt(2)
+                pf.line_spacing = 1.0
+                txt = par.text.strip()
+                numeric = bool(re.fullmatch(r"[\d.,%\s-]+", txt)) if txt else False
+                pf.alignment = ALIGN.CENTER if (ri == 0 or numeric) else ALIGN.LEFT
+                _font_runs(par, font, cell_size, bold=True if ri == 0 else None)
+
+
+# --------------------------------------------------------------- daftar pustaka
+def _fix_reference(text: str):
+    m = REF_FIX_RE.match(text)
+    if not m or any(x in m.group(1) for x in ("&", " dan ", ";")):
+        return text
+    surname, given, year, rest = m.groups()
+    initials = " ".join(f"{w[0].upper()}." for w in re.findall(r"[A-Za-z]+", given))
+    return f"{surname.strip()}, {initials} ({year}). {rest}"
+
+
+def _check_references(refs, body_text, rep: Report):
+    parsed = []
+    for t in refs:
+        m = re.match(r"^([^,.(\d]+)", t)
+        y = re.search(r"\b(19|20)\d{2}\b", t)
+        if m and y:
+            parsed.append((m.group(1).strip().lower(), y.group(0), t))
+    for t in refs:
+        short = _clean(t)[:45]
+        if not re.search(r"\(\d{4}[a-z]?\)", t):
+            rep.warn(f"Daftar pustaka: tahun tidak dalam tanda kurung → \"{short}…\"")
+        elif re.search(r"[\"“”]", t):
+            rep.warn(f"Daftar pustaka: judul dalam tanda kutip, gaya tidak seragam → \"{short}…\"")
+
+    cited = set()
+    name = r"[A-Z][a-zA-Z'\-]+"
+    narrative = re.compile(
+        rf"({name})(?:\s+(?:dan|&|and)\s+{name}|\s+et al\.?)?\s*\((\d{{4}})[a-z]?\)"
     )
+    inparen = re.compile(
+        rf"^\s*(?:lihat\s+|dalam\s+)?({name})(?:\s+(?:dan|&|and)\s+{name}|\s+et al\.?)?,?\s+(\d{{4}})"
+    )
+    for t in body_text:
+        for m in narrative.finditer(t):
+            cited.add((m.group(1).lower(), m.group(2)))
+        for grp in re.findall(r"\(([^()]*\d{4}[^()]*)\)", t):
+            for part in grp.split(";"):
+                m = inparen.match(part)
+                if m:
+                    cited.add((m.group(1).lower(), m.group(2)))
+    ref_keys = {(s, y) for s, y, _ in parsed}
+    for s, y in sorted(cited - ref_keys):
+        rep.warn(f"Dikutip di teks tapi tidak ada di daftar pustaka: {s.title()} ({y})")
+    for s, y, _ in parsed:
+        if (s, y) not in cited:
+            rep.warn(f"Ada di daftar pustaka tapi tidak dikutip di teks: {s.title()} ({y})")
 
 
-def format_document(
-    input_path,
-    output_path,
-    font="Times New Roman",
-    font_size=12,
-    spacing=1.5,
-    margin_left=4,
-    margin_right=3,
-    margin_top=3,
-    margin_bottom=3,
-    table_font_size=None,
-):
-    font_size = float(font_size)
-    spacing = float(spacing)
-    if table_font_size is None:
-        table_font_size = max(font_size - 1, 10)
+# --------------------------------------------------------------------- utama
+def format_document(input_path, output_path, font="Times New Roman",
+                    font_size=12, spacing=1.5, margins=None):
+    mg = {**DEFAULT_MARGINS, **(margins or {})}
+    font_size, spacing = int(font_size), float(spacing)
+    text_w = 21.0 - mg["left"] - mg["right"]
+    rep = Report()
 
-    doc = Document(input_path)
-    setup_styles(doc, font, font_size, spacing)
+    doc = Document(str(input_path))
+    body = doc.element.body
+    _reset_sections(doc)
+    _setup_styles(doc, font, font_size, spacing, mg)
 
-    paragraphs = list(doc.paragraphs)
-    kinds, cover_end = classify(paragraphs)
-    first_text_idx = next((i for i, k in enumerate(kinds) if k != "empty"), None)
+    items = []
+    for child in body.iterchildren():
+        if child.tag == qn("w:p"):
+            items.append(("p", Paragraph(child, doc._body)))
+        elif child.tag == qn("w:tbl"):
+            items.append(("t", Table(child, doc._body)))
 
-    JUST = WD_ALIGN_PARAGRAPH.JUSTIFY
-    LEFT = WD_ALIGN_PARAGRAPH.LEFT
-    CENTER = WD_ALIGN_PARAGRAPH.CENTER
+    # ---------------- 1) klasifikasi struktur ----------------
+    roles, delete, skip = [], [], set()
+    body_text, refs = [], []
+    region, chapter_no = "cover", None
+    first_front = first_chapter = toc_heading = None
+    cover_has_content = False
 
-    for i, (p, kind) in enumerate(zip(paragraphs, kinds)):
-        if kind == "empty":
+    def next_nonblank(start):
+        for j in range(start, len(items)):
+            if items[j][0] == "t" or not _is_blank(items[j][1]):
+                return j
+        return None
+
+    i = 0
+    while i < len(items):
+        if i in skip:
+            i += 1
+            continue
+        kind, obj = items[i]
+        if kind == "t":
+            roles.append(("table", obj))
+            for row in obj.rows:
+                for c in row.cells:
+                    body_text.append(c.text)
+            i += 1
             continue
 
-        runs = all_runs(p)
+        p = obj
+        for br in p._p.xpath('.//w:br[@w:type="page"]'):
+            br.getparent().remove(br)
+        text = _clean(p.text)
 
-        if kind in ("bab", "bab_only", "front", "chapter_title", "h1_other"):
-            p.style = get_style(doc, "Heading 1")
-            _layout(
-                p, CENTER, line=spacing,
-                after=0 if kind == "bab_only" else 12,
-                keep_next=True,
-                page_break=True if (kind in ("bab", "bab_only", "front") and i != first_text_idx) else False,
-            )
-        elif kind in ("h2", "h3"):
-            p.style = get_style(doc, "Heading 2" if kind == "h2" else "Heading 3")
-            _layout(p, LEFT, line=spacing, keep_next=True, page_break=False)
+        if region == "toc":
+            if _is_blank(p) or TOC_ENTRY_RE.search(text):
+                delete.append(p)
+                i += 1
+                continue
+            region = "front"
 
-        if kind in ("bab", "bab_only", "front", "chapter_title", "h1_other", "h2", "h3"):
-            for r in runs:
-                set_font(r, font, font_size)
-                r.font.bold = True
-                r.font.italic = False
-                r.font.underline = False
-                r.font.all_caps = None
-                r.font.small_caps = None
-                r.font.color.rgb = BLACK
+        if _is_blank(p):
+            if region == "cover":
+                roles.append(("cover_blank", p))
+            else:
+                delete.append(p)
+            i += 1
+            continue
+        if not text:  # paragraf berisi gambar
+            roles.append(("figure", p))
+            i += 1
             continue
 
-        if kind == "cover":
-            _layout(p, CENTER, line=1.0)
-        elif kind == "toc":
-            if not (p.style is not None and p.style.name.lower().startswith("toc")):
-                _layout(p, LEFT, line=1.0)
+        key = re.sub(r"[\s:]+$", "", text).upper()
+        if key in FRONT_KEYS or re.fullmatch(r"LAMPIRAN(\s+\d+)?", key):
+            if first_front is None and first_chapter is None:
+                first_front = p
+            region = ("toc" if key == "DAFTAR ISI" else "pustaka" if key == "DAFTAR PUSTAKA"
+                      else "lampiran" if key.startswith("LAMPIRAN")
+                      else "abstrak" if key in ("ABSTRAK", "ABSTRACT") else "front")
+            if key == "DAFTAR ISI":
+                toc_heading = p
+            roles.append(("h1", p, key, key == "DAFTAR ISI"))
+            i += 1
+            continue
+
+        cm = CHAPTER_RE.match(text) if region not in ("pustaka", "lampiran") else None
+        if cm:
+            num, rest = cm.group(1), cm.group(2).strip(" .:-–")
+            title, ok = None, True
+            if rest:
+                if _is_heading_text(rest):
+                    title = rest
+                else:
+                    ok = False
             else:
-                p.paragraph_format.line_spacing = 1.0
-        elif kind == "caption":
-            nxt = p._p.getnext()
-            keep = (nxt is not None and nxt.tag == qn("w:tbl")) or p.text.strip().lower().startswith("tabel")
-            _layout(p, CENTER, line=1.0, after=6, keep_next=True if keep else None)
-            for r in runs:
-                r.font.bold = CAPTION_BOLD
-                r.font.italic = False
-        elif kind == "keywords":
-            _layout(p, LEFT, line=spacing)
-        elif kind == "pustaka":
-            _layout(p, JUST, first=-1.25, left=1.25, line=1.0, after=8)
-            used = [r for r in runs if r.text.strip()]
-            if used and all(r.italic for r in used):   # seluruh entri miring = tidak konsisten
-                for r in used:
-                    r.italic = False
-        elif kind == "list":
-            if _has_numbering(p):
-                p.alignment = JUST
-                p.paragraph_format.line_spacing = spacing
-                p.paragraph_format.space_before = Pt(0)
-                p.paragraph_format.space_after = Pt(0)
-            else:
-                _layout(p, JUST, first=-0.65, left=1.9, line=spacing)
+                j = next_nonblank(i + 1)
+                if j is not None and items[j][0] == "p":
+                    nt = _clean(items[j][1].text)
+                    if nt and nt.isupper() and _is_heading_text(nt) and not SUB_RE.match(nt):
+                        title = nt
+                        skip.add(j)
+                        delete.append(items[j][1])
+            if ok:
+                if first_chapter is None:
+                    first_chapter = p
+                region = "body"
+                chapter_no = _roman(num) if not num.isdigit() else int(num)
+                roles.append(("chapter", p, f"BAB {num.upper()}", title))
+                i += 1
+                continue
+
+        sm = SUB_RE.match(text) if region == "body" else None
+        if (sm and len(text) <= 150 and not text.endswith((".", ",", ";", ":"))
+                and (chapter_no is None or sm.group(1).split(".")[0] == str(chapter_no))):
+            level = min(sm.group(1).count(".") + 1, 3)
+            roles.append(("sub", p, sm.group(1), sm.group(2), level))
+            i += 1
+            continue
+
+        if region == "pustaka":
+            refs.append(p)
+            roles.append(("ref", p))
+            i += 1
+            continue
+
+        if region == "cover":
+            cover_has_content = True
+            roles.append(("cover", p))
+            i += 1
+            continue
+
+        capm = CAPTION_RE.match(text) if region in ("body", "lampiran") else None
+        if capm and capm.group(3) and capm.group(3)[0].isupper() and len(capm.group(3)) <= 200 \
+                and not capm.group(3).endswith("."):
+            roles.append(("caption", p, capm.group(1).capitalize(), capm.group(2), capm.group(3).strip()))
+            i += 1
+            continue
+
+        if region in ("body", "lampiran", "front") and LIST_RE.match(text) and not SUB_RE.match(text):
+            group, last, pending = [], i, []
+            j = i
+            while j < len(items) and items[j][0] == "p":
+                pj = items[j][1]
+                if _is_blank(pj):
+                    pending.append(pj)
+                    j += 1
+                    continue
+                if not LIST_RE.match(_clean(pj.text)) or SUB_RE.match(_clean(pj.text)):
+                    break
+                group.append(pj)
+                delete.extend(pending)
+                pending = []
+                last = j
+                j += 1
+            if len(group) >= 2:
+                first_mark = LIST_MARK_RE.match(_clean(group[0].text)).group(0).strip(" ().")
+                roles.append(("list", group, first_mark.isdigit()))
+                for g in group:
+                    body_text.append(g.text)
+                i = last + 1
+                continue
+
+        if NOTE_RE.match(text):
+            roles.append(("note", p))
+        elif region == "front" and (DATE_SIGN_RE.match(text) or key in ("PENULIS", "PENYUSUN")):
+            roles.append(("sign", p))
+        elif region == "abstrak" and re.match(r"^Kata kunci\s*:", text, re.IGNORECASE):
+            roles.append(("keywords", p))
+        else:
+            roles.append(("body", p, region))
+            body_text.append(p.text)
+        i += 1
+
+    # ---------------- 2) struktur dokumen (bagian & daftar isi) ----------------
+    for p in delete:
+        if p._p.getparent() is not None:
+            p._p.getparent().remove(p._p)
+    if delete:
+        rep.fix("Paragraf kosong / daftar isi manual lama dibersihkan", len(delete))
+
+    if toc_heading is not None:
+        toc_heading._p.addnext(_toc_paragraph(font, font_size))
+        st = doc.settings.element
+        uf = OxmlElement("w:updateFields")
+        uf.set(qn("w:val"), "true")
+        st.append(uf)
+        rep.fix("Daftar isi manual diganti daftar isi otomatis (berbasis judul BAB/subbab)")
+
+    first_head = first_front or first_chapter
+    kinds = []
+    if cover_has_content and first_head is not None:
+        kinds.append("cover")
+        _break_before(doc, first_head)
+    if first_front is not None:
+        kinds.append("front")
+        if first_chapter is not None:
+            _break_before(doc, first_chapter)
+    if first_chapter is not None:
+        kinds.append("body")
+    section_starts = {id(x._p) for x in (first_front, first_chapter) if x is not None}
+
+    if first_chapter is None:
+        rep.warn("Judul BAB tidak terdeteksi. Pastikan ditulis seperti \"BAB I\" lalu judulnya.")
+
+    # ---------------- 3) format per jenis paragraf ----------------
+    def fmt(p, style="Normal", align=None, first=None, left=None, before=0, after=0,
+            line=None, keep_next=None, page_break=None):
+        p.style = doc.styles[style]
+        pf = p.paragraph_format
+        pf.alignment = align
+        pf.first_line_indent = first
+        pf.left_indent = left
+        pf.right_indent = None
+        pf.space_before = Pt(before)
+        pf.space_after = Pt(after)
+        pf.line_spacing = line
+        pf.keep_with_next = keep_next
+        pf.page_break_before = page_break
+        pf.widow_control = True
+
+    def set_text(p, text):
+        p.clear()
+        p.add_run(text)
+
+    for role in roles:
+        k = role[0]
+        if k == "table":
+            _format_table(role[1], font, font_size, text_w)
+            rep.fix("Tabel diberi garis, header, dan lebar disesuaikan")
+        elif k == "cover_blank":
+            fmt(role[1], align=ALIGN.CENTER, line=1.0)
+        elif k == "cover":
+            p = role[1]
+            _tidy_text(p)
+            fmt(p, align=ALIGN.CENTER, line=1.0)
+            _font_runs(p, font, font_size)
+        elif k == "h1":
+            _, p, key, is_toc = role
+            _strip_numpr(p)
+            set_text(p, key)
+            fmt(p, style="Heading 1", page_break=(False if id(p._p) in section_starts else True))
+            if is_toc:  # judul daftar isi tidak ikut masuk ke daftar isi
+                ppr = p._p.get_or_add_pPr()
+                ol = OxmlElement("w:outlineLvl"); ol.set(qn("w:val"), "9")
+                ppr.append(ol)
+            rep.fix("Judul bagian depan/belakang diseragamkan (huruf kapital, tengah)")
+        elif k == "chapter":
+            _, p, label, title = role
+            _strip_numpr(p)
+            p.clear()
+            r = p.add_run(label)
+            if title:
+                r.add_break()
+                r.add_text(title.upper())
+            fmt(p, style="Heading 1", page_break=(False if id(p._p) in section_starts else True))
+            rep.fix("Judul BAB diseragamkan (2 baris, kapital, mulai halaman baru)")
+        elif k == "sub":
+            _, p, num, title, level = role
+            _strip_numpr(p)
+            set_text(p, f"{num} {_title_case(title)}")
+            fmt(p, style=f"Heading {level}")
+            rep.fix("Judul subbab diseragamkan (nomor tanpa titik akhir, huruf kapital tiap kata)")
+        elif k == "caption":
+            _, p, label, num, title = role
+            _strip_numpr(p)
+            set_text(p, f"{label} {num} {_title_case(title) if title.isupper() else title}")
+            is_table = label in ("Tabel",)
+            fmt(p, align=ALIGN.CENTER, before=6 if is_table else 0, after=6 if is_table else 12,
+                line=1.0, keep_next=True if is_table else None)
+            _font_runs(p, font, font_size, bold=True)
+            rep.fix("Caption tabel/gambar diseragamkan (\"Tabel 4.1 Judul\", tebal, tengah)")
+        elif k == "list":
+            _, group, numeric = role
+            for n, g in enumerate(group, start=1):
+                marker = f"{n}." if numeric else f"{chr(96 + n)}."
+                runs = [r for r in g.runs if r.text.strip()]
+                if runs and LIST_MARK_RE.match(runs[0].text):
+                    runs[0].text = LIST_MARK_RE.sub(f"{marker}\t", runs[0].text, count=1)
+                else:
+                    txt = LIST_MARK_RE.sub("", _clean(g.text), count=1)
+                    set_text(g, f"{marker}\t{txt}")
+                _tidy_text(g)
+                fmt(g, align=ALIGN.JUSTIFY, left=Cm(1.75), first=Cm(-0.75), line=spacing)
+                g.paragraph_format.tab_stops.add_tab_stop(Cm(1.75))
+                _font_runs(g, font, font_size)
+            rep.fix("Penomoran daftar diseragamkan (1. 2. 3. / a. b. c.)", len(group))
+        elif k == "figure":
+            fmt(role[1], align=ALIGN.CENTER, line=1.0, after=6, keep_next=True)
+        elif k == "note":
+            p = role[1]
+            _tidy_text(p)
+            fmt(p, align=ALIGN.LEFT, after=8, line=1.0)
+            _font_runs(p, font, max(font_size - 1, 9))
+        elif k == "sign":
+            p = role[1]
+            _tidy_text(p)
+            fmt(p, align=ALIGN.RIGHT, line=spacing)
+            _font_runs(p, font, font_size)
+        elif k == "keywords":
+            p = role[1]
+            _tidy_text(p)
+            fmt(p, align=ALIGN.JUSTIFY, before=6, line=1.0)
+            _font_runs(p, font, font_size)
+            prev = p._p.getprevious()
+            if prev is not None and prev.tag == qn("w:p"):
+                Paragraph(prev, p._parent).paragraph_format.keep_with_next = True
+        elif k == "ref":
+            p = role[1]
+            fixed = _fix_reference(_clean(p.text))
+            if fixed != _clean(p.text):
+                set_text(p, fixed)
+                rep.fix("Entri daftar pustaka disesuaikan ke gaya APA (nama, inisial, (tahun).)")
+            _tidy_text(p)
+            fmt(p, align=ALIGN.LEFT, left=Cm(1.0), first=Cm(-1.0), after=8, line=1.0)
+            _font_runs(p, font, font_size)
         else:  # body
-            _layout(p, JUST, first=1.25, line=spacing)
-
-        for r in runs:
-            set_font(r, font, font_size)
-
-    # ---- buang paragraf kosong (pengganti enter/page break manual)
-    for idx in range(len(paragraphs) - 1, -1, -1):
-        if kinds[idx] != "empty":
-            continue
-        p = paragraphs[idx]
-        if not _is_removable_empty(p):
-            continue
-        in_cover = cover_end is not None and idx < cover_end
-        if in_cover:
-            # di cover spasi kosong dipertahankan, kecuali yang menumpuk di ujung
-            tail = all(k == "empty" for k in kinds[idx:cover_end])
-            if not tail:
+            _, p, reg = role
+            _tidy_text(p)
+            if _is_blank(p):
                 continue
-        el = p._p
-        prev, nxt = el.getprevious(), el.getnext()
-        prev_tbl = prev is not None and prev.tag == qn("w:tbl")
-        next_tbl = nxt is not None and nxt.tag == qn("w:tbl")
-        if prev_tbl and (next_tbl or nxt is None or nxt.tag == qn("w:sectPr")):
-            continue  # jangan sampai dua tabel menyatu / tabel jadi elemen terakhir
-        if el.xpath('.//w:br[@w:type="page"]'):
-            nxt_kind = next((k for k in kinds[idx + 1:] if k != "empty"), None)
-            if nxt_kind not in ("bab", "bab_only", "front"):
-                continue
-        el.getparent().remove(el)
+            if reg == "abstrak":
+                fmt(p, align=ALIGN.JUSTIFY, first=Cm(1.0), after=6, line=1.0)
+            else:
+                fmt(p, align=ALIGN.JUSTIFY, first=Cm(1.0), line=spacing)
+            _font_runs(p, font, font_size)
 
-    # ---- beri jarak untuk paragraf yang tepat berada di bawah tabel
-    for p, kind in zip(paragraphs, kinds):
-        if kind in ("empty", "cover") or p._p.getparent() is None:
-            continue
-        prev = p._p.getprevious()
-        if prev is not None and prev.tag == qn("w:tbl"):
-            p.paragraph_format.space_before = Pt(12)
+    # daftar pustaka: urut abjad
+    ref_paras = [r[1] for r in roles if r[0] == "ref"]
+    if ref_paras:
+        order = sorted(ref_paras, key=lambda p: re.sub(r"[^a-z0-9 ]", "", p.text.lower()))
+        if [id(p._p) for p in order] != [id(p._p) for p in ref_paras]:
+            anchor = ref_paras[0]._p.getprevious()
+            for p in order:
+                anchor.addnext(p._p)
+                anchor = p._p
+            rep.fix("Daftar pustaka diurutkan sesuai abjad")
+        _check_references([p.text for p in order], body_text, rep)
+    else:
+        rep.warn("Daftar Pustaka tidak ditemukan.")
 
-    # ---- tabel
-    usable_twips = int((21.0 - float(margin_left) - float(margin_right)) / 2.54 * 1440)
-    format_tables(doc, font, table_font_size, usable_twips)
+    rep.fix("Font, ukuran, spasi, rata kiri-kanan, dan indentasi paragraf diseragamkan")
 
-    # ---- halaman & nomor halaman
-    for idx, section in enumerate(doc.sections):
-        section.page_width = Cm(21)
-        section.page_height = Cm(29.7)
-        section.left_margin = Cm(margin_left)
-        section.right_margin = Cm(margin_right)
-        section.top_margin = Cm(margin_top)
-        section.bottom_margin = Cm(margin_bottom)
+    # ---------------- 4) halaman & nomor halaman ----------------
+    _page_setup(doc, mg)
+    secs = doc.sections
+    if len(secs) == len(kinds):
+        has_cover = "cover" in kinds
+        for sec, kd in zip(secs, kinds):
+            if kd == "cover":
+                _set_pgnum(sec._sectPr, "lowerRoman", 1)
+            elif kd == "front":
+                _setup_footer(sec, font, font_size, "lowerRoman", 2 if has_cover else 1)
+            else:
+                _setup_footer(sec, font, font_size, "decimal", 1)
+        rep.fix("Nomor halaman: sampul tanpa nomor, bagian awal romawi, BAB I dst. angka mulai 1")
+    elif len(secs) == 1:
+        _setup_footer(secs[0], font, font_size, "decimal", 1)
 
-        footer = section.footer
-        if idx > 0 and footer.is_linked_to_previous:
-            continue
-        add_page_number(footer.paragraphs[0], font, font_size)
-
-        if idx == 0 and cover_end is not None:
-            # cover tanpa nomor halaman
-            section.different_first_page_header_footer = True
-            first_footer = section.first_page_footer
-            first_footer.is_linked_to_previous = False
-            for child in list(first_footer.paragraphs[0]._p):
-                if child.tag != qn("w:pPr"):
-                    first_footer.paragraphs[0]._p.remove(child)
-
-    doc.save(output_path)
-    return output_path
+    doc.save(str(output_path))
+    return rep.as_dict()
